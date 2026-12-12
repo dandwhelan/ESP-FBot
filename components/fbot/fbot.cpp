@@ -2,6 +2,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include "esp_attr.h"
+#include "esp_rtc_time.h"
 #include <algorithm>
 #include <cmath>
 
@@ -22,6 +23,39 @@ struct SettingsCache {
   uint8_t data[SETTINGS_CACHE_MAX];
 };
 static RTC_DATA_ATTR SettingsCache rtc_settings_cache = {0, 0, {0}};
+
+// Last status snapshot for the display, also kept through deep sleep (see FbotSnapshot)
+static const uint32_t SNAPSHOT_MAGIC = 0x46425356;  // "FBSV"
+struct SnapshotCache {
+  uint32_t magic;
+  uint64_t time_us;  // esp_rtc_get_time_us() when taken: keeps counting in deep sleep
+  FbotSnapshot data;
+};
+static RTC_DATA_ATTR SnapshotCache rtc_snapshot = {};
+
+const FbotSnapshot &Fbot::snapshot() const { return rtc_snapshot.data; }
+
+bool Fbot::has_snapshot() const { return rtc_snapshot.magic == SNAPSHOT_MAGIC; }
+
+uint32_t Fbot::snapshot_age_s() const {
+  if (!this->has_snapshot())
+    return 0;
+  return static_cast<uint32_t>((esp_rtc_get_time_us() - rtc_snapshot.time_us) / 1000000ULL);
+}
+
+const char *Fbot::status_text(const FbotSnapshot &s) {
+  if (s.critical_fault)
+    return "Critical Hardware Fault (Error 79)";
+  if (s.temp_protection)
+    return "Temperature Protection Active";
+  if (s.inverter_fault)
+    return "Inverter Fault (Error 78)";
+  if (s.charging)
+    return "Charging";
+  if (s.standby)
+    return "Standby";
+  return "Normal";
+}
 
 static const uint32_t SENSOR_GRACE_MS = 60000;
 
@@ -513,21 +547,48 @@ void Fbot::parse_notification(const uint8_t *data, uint16_t length) {
   if (this->temp_protection_binary_sensor_ != nullptr) this->temp_protection_binary_sensor_->publish_state(is_temp_prot);
   if (this->inverter_fault_binary_sensor_ != nullptr) this->inverter_fault_binary_sensor_->publish_state(is_inverter_fault);
 
+  // Snapshot for the display (kept through deep sleep)
+  FbotSnapshot &snap = rtc_snapshot.data;
+  snap.soc = battery_percent;
+  snap.battery_voltage = battery_voltage;
+  snap.battery_capacity = battery_capacity;
+  snap.ac_in_voltage = ac_in_voltage;
+  snap.ac_out_voltage = ac_out_voltage;
+  snap.ac_out_frequency = ac_out_frequency;
+  snap.usb_watts[0] = usb_a1_power;
+  snap.usb_watts[1] = usb_a2_power;
+  snap.usb_watts[2] = usb_c1_power;
+  snap.usb_watts[3] = usb_c2_power;
+  snap.usb_watts[4] = usb_c3_power;
+  snap.usb_watts[5] = usb_c4_power;
+  snap.input_watts = input_watts;
+  snap.ac_input_watts = ac_input_watts;
+  snap.dc_input_watts = dc_input_watts;
+  snap.output_watts = output_watts;
+  snap.total_watts = total_watts;
+  snap.fan_level = fan_level;
+  snap.time_to_full = time_to_full;
+  snap.time_to_empty = time_to_empty;
+  snap.protection_flags = protection_flags;
+  snap.error_code = error_code;
+  snap.usb_on = usb_state;
+  snap.dc_on = dc_state;
+  snap.ac_on = ac_state;
+  snap.light_on = light_state;
+  snap.charging = is_charging;
+  snap.standby = is_standby;
+  snap.ups_bypass = ups_bypass_active;
+  snap.critical_fault = is_crit_fault;
+  snap.temp_protection = is_temp_prot;
+  snap.inverter_fault = is_inverter_fault;
+  snap.battery_s1 = battery_s1_connected;
+  snap.battery_s2 = battery_s2_connected;
+  rtc_snapshot.time_us = esp_rtc_get_time_us();
+  rtc_snapshot.magic = SNAPSHOT_MAGIC;
+
 #ifdef USE_TEXT_SENSOR
   if (this->system_status_text_sensor_ != nullptr) {
-    std::string sys_status = "Normal";
-    if (is_crit_fault) {
-      sys_status = "Critical Hardware Fault (Error 79)";
-    } else if (is_temp_prot) {
-      sys_status = "Temperature Protection Active";
-    } else if (is_inverter_fault) {
-      sys_status = "Inverter Fault (Error 78)";
-    } else if (is_charging) {
-      sys_status = "Charging";
-    } else if (is_standby) {
-      sys_status = "Standby";
-    }
-    this->system_status_text_sensor_->publish_state(sys_status);
+    this->system_status_text_sensor_->publish_state(status_text(snap));
   }
 #endif
   
