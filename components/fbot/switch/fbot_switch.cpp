@@ -27,8 +27,9 @@ void FbotSwitch::write_state(bool state) {
   // Check if device is connected before allowing switch changes
   if (!this->parent_->is_connected()) {
     ESP_LOGW(TAG, "Cannot change switch '%s': device is disconnected", this->switch_type_.c_str());
-    // Immediately publish the current state (false) to reject the change
-    this->publish_state(false);
+    // Reject the change: re-publish the last known state (not false, which would
+    // show an output as off in Home Assistant while it may still be on)
+    this->publish_state(this->state);
     return;
   }
   

@@ -35,6 +35,9 @@ static const char *const SERVICE_UUID = "0000a002-0000-1000-8000-00805f9b34fb";
 static const char *const WRITE_CHAR_UUID = "0000c304-0000-1000-8000-00805f9b34fb";
 static const char *const NOTIFY_CHAR_UUID = "0000c305-0000-1000-8000-00805f9b34fb";
 
+// Read responses (0x03 / 0x04): 6-byte header + 80 registers + 2-byte CRC (high byte first)
+static const uint16_t RESPONSE_LENGTH = 168;
+
 // Register definitions - STATUS (0x1104) and SETTINGS (0x1103)
 static const uint8_t REG_FACTORY_RESET = 0;          // Settings: Factory Reset / Unbind (Write 1)
 static const uint8_t REG_CHARGE_LEVEL_STATUS = 2;    // Status: AC Charge Speed Status (1-5)
@@ -123,6 +126,33 @@ static const uint16_t STATUS_FLAG_AC_CHARGING    = 0x8000;    // Bit 15: Active 
 static const uint16_t STATUS_FLAG_INVERTER_STANDBY = 0x4000;  // Bit 14: Inverter Standby
 static const uint16_t STATUS_FLAG_ERROR_PENDING  = 0x0008;    // Bit 3: Transient error/switching
 
+/// Status values for a display, decoded from the last valid status (0x1104) response.
+/// Kept in RTC memory, so after a deep-sleep wake it holds the last known values
+/// until fresh data arrives. Never published to Home Assistant.
+struct FbotSnapshot {
+  float soc;               // %
+  float battery_voltage;   // V
+  float battery_capacity;  // Ah
+  float ac_in_voltage;     // V
+  float ac_out_voltage;    // V
+  float ac_out_frequency;  // Hz
+  float usb_watts[6];      // A1, A2, C1, C2, C3, C4
+  uint16_t input_watts;
+  uint16_t ac_input_watts;
+  uint16_t dc_input_watts;
+  uint16_t output_watts;
+  uint16_t total_watts;
+  uint16_t fan_level;      // 0-5
+  uint16_t time_to_full;   // min
+  uint16_t time_to_empty;  // min
+  uint16_t protection_flags;
+  uint16_t error_code;
+  bool usb_on, dc_on, ac_on, light_on;
+  bool charging, standby, ups_bypass;
+  bool critical_fault, temp_protection, inverter_fault;
+  bool battery_s1, battery_s2;
+};
+
 class Fbot : public esphome::ble_client::BLEClientNode, public Component {
  public:
   void setup() override;
@@ -139,6 +169,19 @@ class Fbot : public esphome::ble_client::BLEClientNode, public Component {
   void set_settings_on_connect(bool v) { this->settings_on_connect_ = v; }
   /// Request the settings block (0x1103) now, e.g. from a lambda
   void request_settings() { this->send_settings_request(); }
+  /// True once a valid status (0x1104) response has been parsed, until sensors are reset to unknown.
+  /// Use this instead of sensor has_state(): publishing NAN ("unknown") also sets has_state().
+  bool has_status() const { return this->status_received_; }
+  /// True once settings (0x1103) are known, from the power station or the deep-sleep cache
+  bool has_settings() const { return this->settings_received_; }
+  /// Last known status values (all zero before the first response). Fresh while has_status().
+  const FbotSnapshot &snapshot() const;
+  /// True once a status response has been received since power-on (survives deep sleep)
+  bool has_snapshot() const;
+  /// Seconds since snapshot() was taken, deep sleep included
+  uint32_t snapshot_age_s() const;
+  /// Short summary: faults, "Charging", "Standby" or "Normal"
+  static const char *status_text(const FbotSnapshot &s);
   void set_poll_timeout(uint32_t timeout) { this->poll_timeout_ms_ = timeout; }
   void set_max_poll_failures(uint8_t max_failures) { this->max_poll_failures_ = max_failures; }
   
@@ -347,6 +390,7 @@ class Fbot : public esphome::ble_client::BLEClientNode, public Component {
   bool connected_{false};
   bool characteristics_discovered_{false};
   bool settings_received_{false};
+  bool status_received_{false};
   
   // Polling failure tracking
   uint8_t consecutive_poll_failures_{0};
@@ -464,6 +508,7 @@ class Fbot : public esphome::ble_client::BLEClientNode, public Component {
   void send_control_command(uint16_t reg, uint16_t value);
   void parse_notification(const uint8_t *data, uint16_t length);
   void parse_settings_notification(const uint8_t *data, uint16_t length);
+  bool validate_response(const uint8_t *data, uint16_t length);
   uint16_t get_register(const uint8_t *data, uint16_t length, uint16_t reg_index);
   
   // State management
