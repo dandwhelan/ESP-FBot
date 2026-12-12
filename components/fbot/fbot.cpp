@@ -2,6 +2,8 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include "esp_attr.h"
+#include <algorithm>
+#include <cmath>
 
 #ifdef USE_ESP32
 
@@ -25,7 +27,8 @@ static const uint32_t SENSOR_GRACE_MS = 60000;
 
 void Fbot::setup() {
   ESP_LOGCONFIG(TAG, "Setting up Fbot...");
-  this->reset_sensors_to_unknown();
+  // Sensors start with no state (shown as unknown). Don't publish NAN here: that
+  // sets has_state() and makes "wait for data" checks pass before any data arrives.
   this->update_connected_state(false);
   // Republish settings cached before deep sleep (once entities are set up)
   if (rtc_settings_cache.magic == SETTINGS_CACHE_MAGIC && rtc_settings_cache.length > 0 &&
@@ -42,7 +45,7 @@ void Fbot::loop() {
   // normally quick); only show "unknown" if the power station stays away.
   if (!this->connected_ && !this->sensors_reset_ && this->disconnected_since_ != 0 &&
       millis() - this->disconnected_since_ > SENSOR_GRACE_MS) {
-    ESP_LOGW(TAG, "No connection for %us, marking sensors unknown", SENSOR_GRACE_MS / 1000);
+    ESP_LOGW(TAG, "No connection for %us, marking sensors unknown", (unsigned) (SENSOR_GRACE_MS / 1000));
     this->reset_sensors_to_unknown();
     this->sensors_reset_ = true;
   }
@@ -176,6 +179,8 @@ void Fbot::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_i
         uint32_t now = millis();
         this->last_poll_time_ = now;
         this->last_settings_request_time_ = now;
+        // Start the poll timeout now, so a link that never answers is also dropped
+        this->last_successful_poll_ = now ? now : 1;
         this->send_read_request();
         if (this->settings_on_connect_)
           this->set_timeout(500, [this]() { this->send_settings_request(); });
@@ -299,20 +304,38 @@ uint16_t Fbot::get_register(const uint8_t *data, uint16_t length, uint16_t reg_i
   return (data[offset] << 8) | data[offset + 1];
 }
 
+bool Fbot::validate_response(const uint8_t *data, uint16_t length) {
+  if (length < RESPONSE_LENGTH) {
+    ESP_LOGW(TAG, "Response too short: %u bytes (expected %u)", length, RESPONSE_LENGTH);
+    return false;
+  }
+  uint16_t crc = this->calculate_checksum(data, RESPONSE_LENGTH - 2);
+  uint16_t rx_crc = (data[RESPONSE_LENGTH - 2] << 8) | data[RESPONSE_LENGTH - 1];
+  if (crc != rx_crc) {
+    ESP_LOGW(TAG, "Bad response CRC: got 0x%04X, expected 0x%04X", rx_crc, crc);
+    return false;
+  }
+  return true;
+}
+
 void Fbot::parse_notification(const uint8_t *data, uint16_t length) {
-  if (length < 6) {
-    ESP_LOGW(TAG, "Notification too short: %d bytes", length);
+  if (length < 2 || data[0] != 0x11) {
+    ESP_LOGVV(TAG, "Ignoring notification (length=%u)", length);
     return;
   }
-  
+  if (data[1] != 0x03 && data[1] != 0x04) {
+    // e.g. 0x06 write echo
+    ESP_LOGVV(TAG, "Ignoring function code 0x%02x", data[1]);
+    return;
+  }
+  // A truncated or corrupt response would otherwise publish zeros (0% SOC, faults cleared)
+  if (!this->validate_response(data, length)) {
+    return;
+  }
+
   this->consecutive_poll_failures_ = 0;
   this->last_successful_poll_ = millis();
-  
-  if (data[0] != 0x11) {
-    ESP_LOGVV(TAG, "Invalid header byte: 0x%02x", data[0]);
-    return;
-  }
-  
+
   if (data[1] == 0x03) {
     if (length <= SETTINGS_CACHE_MAX) {
       memcpy(rtc_settings_cache.data, data, length);
@@ -321,12 +344,9 @@ void Fbot::parse_notification(const uint8_t *data, uint16_t length) {
     }
     this->parse_settings_notification(data, length);
     return;
-  } else if (data[1] == 0x04) {
-    // Read Input Registers response (Status)
-  } else {
-    ESP_LOGVV(TAG, "Unknown function code: 0x%02x", data[1]);
-    return;
   }
+
+  // Function 0x04: Read Input Registers response (Status)
   
   // 1. Batteries
   float battery_percent = this->get_register(data, length, REG_BATTERY_MAIN_SOC) / 10.0f;
@@ -516,7 +536,9 @@ void Fbot::parse_notification(const uint8_t *data, uint16_t length) {
   if (this->dc_switch_ != nullptr) this->dc_switch_->publish_state(dc_state);
   if (this->ac_switch_ != nullptr) this->ac_switch_->publish_state(ac_state);
   if (this->light_switch_ != nullptr) this->light_switch_->publish_state(light_state);
-  
+
+  this->status_received_ = true;
+
   ESP_LOGD(TAG, "SOC: %.1f%% (S1:%.1f%% S2:%.1f%% S3:%.1f%% S4:%.1f%%), In: %dW, Out: %dW, Grid: %dW, Fan: %d, Err: %d", 
            battery_percent, battery_percent_s1, battery_percent_s2, battery_percent_s3, battery_percent_s4,
            input_watts, output_watts, ac_grid_power, fan_level, error_code);
@@ -740,22 +762,27 @@ void Fbot::control_key_sound(bool state) {
   this->set_timeout(500, [this]() { this->send_settings_request(); });
 }
 
+// Clamp before converting: casting a negative or NaN float to uint16_t is undefined
+static uint16_t clamp_to_u16(float value, float lo, float hi) {
+  if (std::isnan(value))
+    value = lo;
+  return static_cast<uint16_t>(roundf(std::clamp(value, lo, hi)));
+}
+
 void Fbot::set_threshold_charge(float percent) {
-  uint16_t value = static_cast<uint16_t>(percent * 10);
-  if (value < 100) { value = 100; }
-  if (value > 1000) { value = 1000; }
-  this->send_control_command(REG_THRESHOLD_CHARGE, value);
+  this->send_control_command(REG_THRESHOLD_CHARGE, clamp_to_u16(percent * 10.0f, 100.0f, 1000.0f));
 }
 
 void Fbot::set_threshold_discharge(float percent) {
-  uint16_t value = static_cast<uint16_t>(percent * 10);
-  if (value < 0) { value = 0; }
-  if (value > 500) { value = 500; }
-  this->send_control_command(REG_THRESHOLD_DISCHARGE, value);
+  this->send_control_command(REG_THRESHOLD_DISCHARGE, clamp_to_u16(percent * 10.0f, 0.0f, 500.0f));
 }
 
 void Fbot::set_sleep_timer(float minutes) {
-  uint16_t value = static_cast<uint16_t>(minutes);
+  if (std::isnan(minutes) || minutes < 0.0f) {
+    ESP_LOGE(TAG, "BLOCKED WRITE: invalid Machine Shutdown value");
+    return;
+  }
+  uint16_t value = static_cast<uint16_t>(std::min(minutes, 480.0f));
   
   // CRITICAL BRICK PREVENTION: Reg 68 = 0 permanently bricks Fossibot hardware!
   if (value == 0) {
@@ -773,23 +800,17 @@ void Fbot::set_sleep_timer(float minutes) {
 }
 
 void Fbot::set_charge_current(float amps) {
-  uint16_t value = static_cast<uint16_t>(amps);
-  if (value < 1) value = 1;
-  if (value > 20) value = 20;
-  this->send_control_command(REG_CHARGE_CURRENT_SET, value);
+  this->send_control_command(REG_CHARGE_CURRENT_SET, clamp_to_u16(amps, 1.0f, 20.0f));
   this->set_timeout(500, [this]() { this->send_settings_request(); });
 }
 
 void Fbot::set_screen_timeout(float seconds) {
-  uint16_t value = static_cast<uint16_t>(seconds);
-  this->send_control_command(REG_SCREEN_TIMEOUT, value);
+  this->send_control_command(REG_SCREEN_TIMEOUT, clamp_to_u16(seconds, 0.0f, 65535.0f));
   this->set_timeout(500, [this]() { this->send_settings_request(); });
 }
 
 void Fbot::set_booking_charge(float minutes) {
-  uint16_t value = static_cast<uint16_t>(minutes);
-  if (value > 1440) value = 1440;
-  this->send_control_command(REG_BOOKING_CHARGE, value);
+  this->send_control_command(REG_BOOKING_CHARGE, clamp_to_u16(minutes, 0.0f, 1440.0f));
   this->set_timeout(500, [this]() { this->send_settings_request(); });
 }
 
@@ -880,6 +901,7 @@ void Fbot::check_poll_timeout() {
 }
 
 void Fbot::reset_sensors_to_unknown() {
+  this->status_received_ = false;
   if (this->battery_percent_sensor_ != nullptr) this->battery_percent_sensor_->publish_state(NAN);
   if (this->battery_percent_s1_sensor_ != nullptr) this->battery_percent_s1_sensor_->publish_state(NAN);
   if (this->battery_percent_s2_sensor_ != nullptr) this->battery_percent_s2_sensor_->publish_state(NAN);

@@ -9,7 +9,8 @@ namespace fbot {
 static const char *const TAG = "fbot.number";
 
 void FbotNumber::setup() {
-  this->publish_state(NAN);
+  // No state until settings arrive (from the power station or the deep-sleep cache).
+  // Publishing NAN here would set has_state() and show "nan" on the display.
 }
 
 void FbotNumber::dump_config() {

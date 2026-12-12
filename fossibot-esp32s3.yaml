@@ -55,15 +55,17 @@ script:
           if (esphome::esp32_ble::global_ble == nullptr || !esphome::esp32_ble::global_ble->is_active()) return;
           esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N0);
           esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_SCAN, ESP_PWR_LVL_N0);
-      # Give up quickly if the power station doesn't answer
+      # Give up quickly if the power station doesn't answer.
+      # has_status(), not sensor has_state(): publishing NAN ("unknown") also sets has_state()
       - wait_until:
           condition:
-            lambda: 'return id(battery_percent).has_state() && id(total_watts).has_state();'
+            lambda: 'return id(my_fbot).has_status();'
           timeout: 25s
-      # Settings (limits, versions) rarely change: fetch on every 6th wake (~hourly).
+      # Settings (limits, versions) rarely change: fetch on every 6th wake (~hourly),
+      # or whenever none are cached yet (first boot, or the hourly fetch was missed).
       # Between fetches the fbot component restores them from RTC memory.
       - lambda: |-
-          if (id(battery_percent).has_state() && (rtc_wake_count % 6 == 0)) {
+          if (id(my_fbot).has_status() && (rtc_wake_count % 6 == 0 || !id(my_fbot).has_settings())) {
             id(my_fbot).request_settings();
           }
           rtc_wake_count++;
@@ -71,6 +73,9 @@ script:
           condition:
             api.connected:
           timeout: 20s
+      # Read the board battery now: its 30s poll may not have run yet on a short wake
+      - component.update: board_batt_v
+      - component.update: board_batt_pct
       - delay: 3s               # Let state updates reach Home Assistant
       - component.update: rlcd_display
       - globals.set:
@@ -99,7 +104,7 @@ script:
             - component.update: rlcd_display
             # Back off when the power station is unreachable: 10, 20, 40, 60 min
             - lambda: |-
-                if (id(battery_percent).has_state()) rtc_ble_fail_count = 0;
+                if (id(my_fbot).has_status()) rtc_ble_fail_count = 0;
                 else if (rtc_ble_fail_count < 3) rtc_ble_fail_count++;
             - deep_sleep.enter:
                 id: deep_sleep_ctrl
@@ -334,7 +339,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-          if (!id(board_batt_v).has_state()) return {};
+          if (!id(board_batt_v).has_state() || std::isnan(id(board_batt_v).state)) return {};
           float pct = (id(board_batt_v).state - 3.3f) / (4.15f - 3.3f) * 100.0f;
           if (pct < 0) pct = 0;
           if (pct > 100) pct = 100;
@@ -542,8 +547,8 @@ display:
           // 1. Top Header Banner
           it.filled_rectangle(0, 0, 400, 26, COLOR_ON);
           it.print(8, 5, id(font_medium), COLOR_OFF, TextAlign::TOP_LEFT, "FOSSIBOT POWER STATION");
-          if (id(board_batt_v).has_state()) {
-          it.printf(290, 7, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "BAT %.2fV %.0f%%", id(board_batt_v).state, id(board_batt_pct).has_state() ? id(board_batt_pct).state : 0.0f);
+          if (fb_val(id(board_batt_v)) > 0.0f) {
+          it.printf(290, 7, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "BAT %.2fV %.0f%%", fb_val(id(board_batt_v)), fb_val(id(board_batt_pct), 0.0f));
           }
           if (id(fbot_connected).state) {
           it.print(392, 5, id(font_small), COLOR_OFF, TextAlign::TOP_RIGHT, "CONNECTED");
@@ -553,21 +558,21 @@ display:
 
           // 2. Input Power (Left Column)
           it.print(12, 34, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "INPUT POWER");
-          float in_w = id(input_watts).has_state() ? id(input_watts).state : 0.0f;
+          float in_w = fb_val(id(input_watts), 0.0f);
           it.printf(12, 48, id(font_large), COLOR_ON, TextAlign::TOP_LEFT, "%.0f W", in_w);
-          float ac_v = id(ac_in_voltage).has_state() ? id(ac_in_voltage).state : 0.0f;
+          float ac_v = fb_val(id(ac_in_voltage), 0.0f);
           it.printf(12, 86, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Grid: %.0f V", ac_v);
-          float ac_chg_w = id(ac_input_watts).has_state() ? id(ac_input_watts).state : 0.0f;
+          float ac_chg_w = fb_val(id(ac_input_watts), 0.0f);
           if (id(fbot_ups_bypass).state && ac_chg_w == 0.0f && in_w > 0.0f) {
             it.printf(12, 102, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Bypass: %.0f W", in_w);
           } else {
             it.printf(12, 102, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "AC Chg: %.0f W", ac_chg_w);
           }
-          float pv_w = id(dc_input_watts).has_state() ? id(dc_input_watts).state : 0.0f;
+          float pv_w = fb_val(id(dc_input_watts), 0.0f);
           it.printf(12, 118, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Solar: %.0f W", pv_w);
 
           // 3. Central Battery SOC & Gauge
-          float soc = id(battery_percent).has_state() ? id(battery_percent).state : 0.0f;
+          float soc = fb_val(id(battery_percent), 0.0f);
           if (soc < 0.0f) soc = 0.0f;
           if (soc > 100.0f) soc = 100.0f;
 
@@ -580,16 +585,16 @@ display:
           }
 
           it.printf(200, 88, id(font_title), COLOR_ON, TextAlign::TOP_CENTER, "%.1f %%", soc);
-          float bat_v = id(battery_voltage).has_state() ? id(battery_voltage).state : 0.0f;
-          float bat_ah = id(battery_capacity).has_state() ? id(battery_capacity).state : 0.0f;
+          float bat_v = fb_val(id(battery_voltage), 0.0f);
+          float bat_ah = fb_val(id(battery_capacity), 0.0f);
           it.printf(200, 110, id(font_small), COLOR_ON, TextAlign::TOP_CENTER, "%.2f V | %.1f Ah", bat_v, bat_ah);
 
           // Remaining runtime / charging countdown
-          if (id(fbot_charging).state && id(time_to_full).has_state() && id(time_to_full).state > 0) {
-          int mins = (int)id(time_to_full).state;
+          if (id(fbot_charging).state && fb_val(id(time_to_full)) > 0) {
+          int mins = (int) fb_val(id(time_to_full));
           it.printf(200, 126, id(font_small), COLOR_ON, TextAlign::TOP_CENTER, "Full in %02dh %02dm", mins / 60, mins % 60);
-          } else if (id(time_to_empty).has_state() && id(time_to_empty).state > 0) {
-          int mins = (int)id(time_to_empty).state;
+          } else if (fb_val(id(time_to_empty)) > 0) {
+          int mins = (int) fb_val(id(time_to_empty));
           it.printf(200, 126, id(font_small), COLOR_ON, TextAlign::TOP_CENTER, "Empty in %02dh %02dm", mins / 60, mins % 60);
           } else if (id(text_system_status).has_state()) {
           it.printf(200, 126, id(font_small), COLOR_ON, TextAlign::TOP_CENTER, "%s", id(text_system_status).state.c_str());
@@ -597,14 +602,14 @@ display:
 
           // 4. Output Power (Right Column)
           it.print(388, 34, id(font_small), COLOR_ON, TextAlign::TOP_RIGHT, "OUTPUT POWER");
-          float out_w = id(output_watts).has_state() ? id(output_watts).state : 0.0f;
+          float out_w = fb_val(id(output_watts), 0.0f);
           it.printf(388, 48, id(font_large), COLOR_ON, TextAlign::TOP_RIGHT, "%.0f W", out_w);
-          float tot_w = id(total_watts).has_state() ? id(total_watts).state : 0.0f;
+          float tot_w = fb_val(id(total_watts), 0.0f);
           it.printf(388, 86, id(font_small), COLOR_ON, TextAlign::TOP_RIGHT, "Total: %.0f W", tot_w);
-          float ac_out_v = id(ac_out_voltage).has_state() ? id(ac_out_voltage).state : 0.0f;
-          float ac_out_hz = id(ac_out_frequency).has_state() ? id(ac_out_frequency).state : 0.0f;
+          float ac_out_v = fb_val(id(ac_out_voltage), 0.0f);
+          float ac_out_hz = fb_val(id(ac_out_frequency), 0.0f);
           it.printf(388, 102, id(font_small), COLOR_ON, TextAlign::TOP_RIGHT, "AC: %.0fV %.0fHz", ac_out_v, ac_out_hz);
-          float fan = id(fan_level).has_state() ? id(fan_level).state : 0.0f;
+          float fan = fb_val(id(fan_level), 0.0f);
           it.printf(388, 118, id(font_small), COLOR_ON, TextAlign::TOP_RIGHT, "Cooling Fan: %.0f/5", fan);
 
           // Divider
@@ -644,7 +649,10 @@ display:
           }
 
           // 6. Diagnostics / Operating Mode Banner - y=187..217
-          if (id(fbot_critical_fault).state) {
+          if (!id(my_fbot).has_status()) {
+          it.filled_rectangle(10, 187, 380, 28, COLOR_ON);
+          it.print(200, 193, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "NO DATA - POWER STATION NOT FOUND");
+          } else if (id(fbot_critical_fault).state) {
           it.filled_rectangle(10, 187, 380, 28, COLOR_ON);
           it.print(200, 193, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "CRITICAL HARDWARE FAULT (ERR 79)");
           } else if (id(fbot_inverter_fault).state) {
@@ -658,20 +666,20 @@ display:
           it.print(200, 193, id(font_medium), COLOR_OFF, TextAlign::TOP_CENTER, "ACTIVE UPS BYPASS MODE");
           } else {
           it.rectangle(10, 187, 380, 28, COLOR_ON);
-          uint16_t prot = id(protection_flags).has_state() ? (uint16_t)id(protection_flags).state : 0;
+          uint16_t prot = (uint16_t)fb_val(id(protection_flags), 0);
           it.printf(200, 193, id(font_medium), COLOR_ON, TextAlign::TOP_CENTER, "Normal Mode | Prot: 0x%04X | Silent: %s",
           prot, id(switch_silent).state ? "ON" : "OFF");
           }
 
           // 7. Middle Status & Telemetry Strip (y=223..263) - fills the bottom space nicely
           it.rectangle(10, 223, 380, 40, COLOR_ON);
-          float cur_limit = id(num_charge_current).has_state() ? id(num_charge_current).state : 0.0f;
-          float out_p = id(output_watts).has_state() ? id(output_watts).state : 0.0f;
+          float cur_limit = fb_val(id(num_charge_current), 0.0f);
+          float out_p = fb_val(id(output_watts), 0.0f);
           it.printf(20, 227, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Charge Max: %.0f A | Silent: %s | Beep: %s",
                     cur_limit, id(switch_silent).state ? "ON" : "OFF", id(switch_key_sound).state ? "ON" : "OFF");
           it.printf(20, 244, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Output: %.0f W | Board: %.2fV (%.0f%%)",
-                    out_p, id(board_batt_v).has_state() ? id(board_batt_v).state : 0.0f,
-                    id(board_batt_pct).has_state() ? id(board_batt_pct).state : 0.0f);
+                    out_p, fb_val(id(board_batt_v), 0.0f),
+                    fb_val(id(board_batt_pct), 0.0f));
           if (id(device_ip).has_state() && id(device_ip).state.length() > 0) {
           it.printf(380, 244, id(font_small), COLOR_ON, TextAlign::TOP_RIGHT, "IP: %s", id(device_ip).state.c_str());
           }
@@ -695,17 +703,17 @@ display:
           it.print(18, 38, id(font_medium), COLOR_ON, TextAlign::TOP_LEFT, "CHARGING & AUDIO");
           it.line(10, 56, 196, 56, COLOR_ON);
 
-          float cur = id(num_charge_current).has_state() ? id(num_charge_current).state : 0.0f;
+          float cur = fb_val(id(num_charge_current), 0.0f);
           it.printf(18, 66, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Max Charge Cur : %.0f A", cur);
           it.printf(18, 92, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "AC Silent Mode : %s", id(switch_silent).state ? "ON" : "OFF");
           it.printf(18, 118, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Key Beep Tone  : %s", id(switch_key_sound).state ? "ON" : "OFF");
-          float chg_max = id(num_threshold_charge).has_state() ? id(num_threshold_charge).state : 100.0f;
+          float chg_max = fb_val(id(num_threshold_charge), 100.0f);
           it.printf(18, 144, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Max Charge Cap : %.0f %%", chg_max);
-          float dchg_min = id(num_threshold_discharge).has_state() ? id(num_threshold_discharge).state : 0.0f;
+          float dchg_min = fb_val(id(num_threshold_discharge), 0.0f);
           it.printf(18, 170, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Min Discharge  : %.0f %%", dchg_min);
-          float scr_to = id(num_screen_timeout).has_state() ? id(num_screen_timeout).state : 0.0f;
-          it.printf(18, 196, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Screen Dim Time: %.0f min", scr_to);
-          float in_max = id(max_ac_input).has_state() ? id(max_ac_input).state : 1100.0f;
+          float scr_to = fb_val(id(num_screen_timeout), 0.0f);
+          it.printf(18, 196, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Screen Dim Time: %.0f s", scr_to);
+          float in_max = fb_val(id(max_ac_input), 1100.0f);
           it.printf(18, 222, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Max AC Input   : %.0f W", in_max);
 
           // 3. Right Column Box (Timers & Sub-MCUs) - y=32..254
@@ -713,19 +721,19 @@ display:
           it.print(212, 38, id(font_medium), COLOR_ON, TextAlign::TOP_LEFT, "TIMERS & FIRMWARE");
           it.line(204, 56, 390, 56, COLOR_ON);
 
-          float sleep_m = id(num_sleep_timer).has_state() ? id(num_sleep_timer).state : 5.0f;
+          float sleep_m = fb_val(id(num_sleep_timer), 5.0f);
           it.printf(212, 66, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Idle Shutdown  : %.0f min", sleep_m);
-          float book_m = id(num_booking_charge).has_state() ? id(num_booking_charge).state : 0.0f;
+          float book_m = fb_val(id(num_booking_charge), 0.0f);
           it.printf(212, 92, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Booking Delay  : %.0f min", book_m);
-          float ac_v = id(ac_mcu_version).has_state() ? id(ac_mcu_version).state : 0.0f;
+          float ac_v = fb_val(id(ac_mcu_version), 0.0f);
           it.printf(212, 118, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "AC MCU Version : v%.1f", ac_v);
-          float bms_v = id(bms_mcu_version).has_state() ? id(bms_mcu_version).state : 0.0f;
+          float bms_v = fb_val(id(bms_mcu_version), 0.0f);
           it.printf(212, 144, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "BMS Version    : v%.1f", bms_v);
-          float pv_v = id(pv_mcu_version).has_state() ? id(pv_mcu_version).state : 0.0f;
+          float pv_v = fb_val(id(pv_mcu_version), 0.0f);
           it.printf(212, 170, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "PV MPPT Version: v%.1f", pv_v);
-          float dc_v = id(dc_mcu_version).has_state() ? id(dc_mcu_version).state : 0.0f;
+          float dc_v = fb_val(id(dc_mcu_version), 0.0f);
           it.printf(212, 196, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Panel MCU Vers : v%.1f", dc_v);
-          uint16_t hw_id = id(hardware_id).has_state() ? (uint16_t)id(hardware_id).state : 0;
+          uint16_t hw_id = (uint16_t)fb_val(id(hardware_id), 0);
           it.printf(212, 222, id(font_small), COLOR_ON, TextAlign::TOP_LEFT, "Hardware ID    : 0x%04X", hw_id);
 
           // 4. Bottom Footer Navigation & Web UI callout
