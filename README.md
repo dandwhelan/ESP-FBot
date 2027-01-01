@@ -21,7 +21,7 @@ This repository features built-in support for the **[Waveshare ESP32-S3-RLCD-4.2
 - **Display**: 4.2-inch Reflective LCD (RLCD, 400×300 resolution, ST7305 controller over SPI)
   - Ultra-low power consumption, sunlight-readable, zero-refresh glare.
 - **Power & Battery**: Onboard 18650 lithium battery slot with battery charging management & ADC voltage/capacity monitoring on `GPIO4`.
-- **Physical Controls**: Onboard `KEY` button on `GPIO18` to toggle between live dashboard and settings pages.
+- **Physical Controls**: Onboard `KEY` button on `GPIO18` wakes the board and flips between the live dashboard and settings pages. The board stays awake for 60 s after the last press.
 - **Wireless**: Integrated BLE client for real-time power station telemetry + 2.4 GHz Wi-Fi (Home Assistant native API + standalone Web UI).
 
 ---
@@ -36,7 +36,9 @@ The Waveshare 4.2" RLCD runs two full-featured interactive pages toggled with th
 - **Output Power**: Total output watts, AC output voltage & frequency (50/60Hz), and fan speed stage (0–5).
 - **Subsystem Badges**: Live indicators for active output ports (`USB`, `AC Inverter`, `DC 12V`, `Light`).
 - **Safety Status Banner**: Real-time alerts for Active UPS Bypass, Inverter Trip (`Error 78`), Temperature Freeze/Extreme Protection, or Critical Comparator Fault (`Error 79`).
-- **Telemetry Bar & Connectivity**: Current charging limit, board 18650 battery voltage/SOC, and local IP/mDNS address.
+- **Last Known Values**: If a wake can't reach the power station, the dashboard keeps showing the last values (cached in RTC memory through deep sleep) and the banner says how old they are.
+- **Detail Strip**: Per-port USB output (A1, A2, C1–C4), SOC charge/discharge limits, max charge current, and extension battery (S1/S2) presence.
+- **Header & Footer**: Board 18650 battery voltage/SOC and link status. While awake the footer shows the web address; while asleep it shows when the next update is due.
 
 ### 2. Settings & Power Limits (`Page 2`)
 - **Charging & Audio Limits**: Max charging current limit (`1–20A`), AC Silent Mode toggle, Key Beep toggle, Max Charge % ceiling, Min Discharge % floor, Screen dimming timeout, and Max AC input ceiling.
